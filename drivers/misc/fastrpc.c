@@ -1809,6 +1809,7 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	struct fastrpc_invoke_ctx *ctx, *n;
+	unsigned int parked = 0;
 	int release_err;
 
 	release_err = fastrpc_release_current_dsp_process(fl);
@@ -1826,10 +1827,18 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 		spin_unlock(&fl->lock);
 		if (!release_err)
 			fastrpc_context_schedule_put_work(ctx);
+		else
+			parked++;
 		fastrpc_context_put(ctx);
 		spin_lock(&fl->lock);
 	}
 	spin_unlock(&fl->lock);
+
+	/* Each parked context keeps one of the channel's context IDs. */
+	if (parked)
+		dev_warn_ratelimited(fl->sctx->dev,
+				     "DSP did not release the process (%d), %u interrupted invokes stay parked\n",
+				     release_err, parked);
 
 	fastrpc_session_free(cctx, fl->sctx);
 	file->private_data = NULL;
