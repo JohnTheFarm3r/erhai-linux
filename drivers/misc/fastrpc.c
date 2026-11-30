@@ -820,6 +820,13 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	kref_init(&ctx->refcount);
+	/*
+	 * The DSP's reference: dropped once, through put_work_scheduled, by
+	 * whoever ends the DSP's use of the message - its answer, the channel's
+	 * removal, the release of the process - or by the invoke itself when
+	 * the message never reached the DSP.
+	 */
+	fastrpc_context_get(ctx);
 
 	return ctx;
 err_idr:
@@ -1340,12 +1347,8 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
-	fastrpc_context_get(ctx);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
-
-	if (ret)
-		fastrpc_context_put(ctx);
 
 	return ret;
 
@@ -1448,21 +1451,14 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 
 	err = fastrpc_get_args(kernel, ctx);
 	if (err)
-		goto bail;
+		goto unsent;
 
 	/* make sure that all CPU memory writes are seen by DSP */
 	dma_wmb();
 	/* Send invoke buffer to remote dsp */
 	err = fastrpc_invoke_send(fl->sctx, ctx, kernel, handle);
-	if (err) {
-		/* Never sent, so not safe to park and resume like bail: does. */
-		spin_lock(&fl->lock);
-		list_del_init(&ctx->node);
-		spin_unlock(&fl->lock);
-		fastrpc_context_put(ctx);
-		dev_dbg(fl->sctx->dev, "Error: Invoke Failed %d\n", err);
-		return err;
-	}
+	if (err)
+		goto unsent;
 
 	/*
 	 * Set message context as polled if the call is for a user PD
@@ -1512,6 +1508,21 @@ bail:
 	if (err)
 		dev_dbg(fl->sctx->dev, "Error: Invoke Failed %d\n", err);
 
+	return err;
+
+unsent:
+	/*
+	 * Never reached the DSP, so it cannot be parked and resumed like bail:
+	 * does, and nothing will answer it: the DSP's reference goes too,
+	 * unless the channel's removal already took it.
+	 */
+	spin_lock(&fl->lock);
+	list_del_init(&ctx->node);
+	spin_unlock(&fl->lock);
+	if (!atomic_xchg(&ctx->put_work_scheduled, 1))
+		fastrpc_context_put(ctx);
+	fastrpc_context_put(ctx);
+	dev_dbg(fl->sctx->dev, "Error: Invoke Failed %d\n", err);
 	return err;
 }
 
@@ -1827,7 +1838,7 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 		spin_unlock(&fl->lock);
 		if (!release_err)
 			fastrpc_context_schedule_put_work(ctx);
-		else
+		else if (!atomic_read(&ctx->put_work_scheduled))
 			parked++;
 		fastrpc_context_put(ctx);
 		spin_lock(&fl->lock);
