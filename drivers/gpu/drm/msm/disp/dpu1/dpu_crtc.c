@@ -303,6 +303,8 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 		*stime = ktime_get();
 
 	line = dpu_encoder_get_linecount(encoder);
+	/* AVR stretches the front porch past VTOTAL: the next frame is due. */
+	line = min(line, vfp_end);
 
 	if (line < vactive_start)
 		line -= vactive_start;
