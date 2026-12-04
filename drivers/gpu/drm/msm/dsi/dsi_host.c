@@ -2718,6 +2718,22 @@ unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host)
 	return to_msm_dsi_host(host)->mode_flags;
 }
 
+void msm_dsi_host_setup_avr(struct mipi_dsi_host *host, bool enable)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 data;
+
+	if (!msm_host->power_on)
+		return;
+
+	data = dsi_read(msm_host, REG_DSI_VID_CFG0);
+	if (enable)
+		data |= DSI_VID_CFG0_AVR_SUPPORT_ENABLE;
+	else
+		data &= ~DSI_VID_CFG0_AVR_SUPPORT_ENABLE;
+	dsi_write(msm_host, REG_DSI_VID_CFG0, data);
+}
+
 void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
