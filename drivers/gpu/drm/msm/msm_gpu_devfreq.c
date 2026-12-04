@@ -77,13 +77,23 @@ static unsigned long get_freq(struct msm_gpu *gpu)
 static unsigned long msm_devfreq_downstep(struct devfreq *devfreq,
 		unsigned long now, unsigned long target)
 {
+	struct device *dev = devfreq->dev.parent;
 	unsigned int i;
 
 	/* A newly lowered cooling or QoS ceiling takes effect at once. */
 	if (now > devfreq->scaling_max_freq ||
 	    DIV_ROUND_UP(now, HZ_PER_KHZ) >
-	    dev_pm_qos_read_value(devfreq->dev.parent, DEV_PM_QOS_MAX_FREQUENCY))
+	    dev_pm_qos_read_value(dev, DEV_PM_QOS_MAX_FREQUENCY))
 		return target;
+
+	/*
+	 * Devfreq applied the floors before calling the target, but a probe
+	 * asks for the OPP below from scratch: never step under a QoS minimum
+	 * (a compositor's boost while it animates) or the thermal floor.
+	 */
+	target = max3(target, devfreq->scaling_min_freq,
+		      (unsigned long)dev_pm_qos_read_value(dev,
+				DEV_PM_QOS_MIN_FREQUENCY) * HZ_PER_KHZ);
 
 	/* Devfreq built this table from the GPU OPPs in ascending order. */
 	for (i = devfreq->max_state; i > 0; i--) {
