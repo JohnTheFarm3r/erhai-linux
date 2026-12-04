@@ -53,6 +53,9 @@ struct panel_desc {
 	bool has_dcs_backlight;
 	bool reset_initially_deasserted;
 	const struct drm_panel_funcs *panel_funcs;
+
+	/* Lowest rate a front porch stretched by whole frames reaches (AVR) */
+	unsigned int vrr_min_vfreq;
 };
 
 static const struct regulator_bulk_data novatek_supplies[] = {
@@ -174,6 +177,13 @@ static int novatek_get_modes(struct drm_panel *panel,
 	connector->display_info.width_mm = desc->width_mm;
 	connector->display_info.height_mm = desc->height_mm;
 	connector->display_info.bpc = desc->bpc;
+
+	if (desc->vrr_min_vfreq) {
+		connector->display_info.monitor_range.min_vfreq = desc->vrr_min_vfreq;
+		connector->display_info.monitor_range.max_vfreq =
+			drm_mode_vrefresh(&desc->modes[0]);
+		drm_connector_set_vrr_capable_property(connector, true);
+	}
 
 	return desc->num_modes;
 }
@@ -793,6 +803,11 @@ static const struct panel_desc csot_xn242_desc = {
 	.is_dual_dsi = true,
 	.reset_initially_deasserted = true,
 	.panel_funcs = &csot_xn242_panel_funcs,
+	/*
+	 * Stock drops this panel to 30 Hz by stretching the front porch to
+	 * 8000 lines: the 120 Hz frame (VTOTAL 2658) shown four times.
+	 */
+	.vrr_min_vfreq = 30,
 };
 
 static const struct of_device_id novatek_of_match[] = {
