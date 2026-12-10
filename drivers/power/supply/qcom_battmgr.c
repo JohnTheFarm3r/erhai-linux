@@ -838,13 +838,13 @@ static int qcom_battmgr_firmware_property(struct qcom_battmgr *battmgr, int opco
  * stock ceiling is 5000. Read on every pass of the charge worker, so it can
  * be lowered, or cleared to stop, while a charger is connected.
  *
- * Off by default. With it set the engine's own limits still apply: the
+ * 5000 by default. The engine's own limits still apply: the
  * table by charge level and temperature, 3 A from 43 C, 4 A per pump, a
  * pack current over 11.4 A for 8 s ends the session, the cross-check and
  * the battery thermal zone. A cable without a 5 A e-marker keeps the
  * charger at 3 A.
  */
-static unsigned int gaugeless_pps_ma;
+static unsigned int gaugeless_pps_ma = 5000;
 module_param(gaugeless_pps_ma, uint, 0644);
 MODULE_PARM_DESC(gaugeless_pps_ma,
 		 "without the pack gauge: PD PPS fast charging up to this bus current in mA (0 = off, at most 5000)");
@@ -867,10 +867,10 @@ MODULE_PARM_DESC(gaugeless_pps_ma,
  * clearing it ends a running tail and gives the charge back to the
  * firmware.
  *
- * Off by default. Setting it accepts the battery profile the firmware
+ * On by default. Setting it accepts the battery profile the firmware
  * selected for the pack as the identity check of the pack, as for PPS.
  */
-static bool gaugeless_ffc;
+static bool gaugeless_ffc = true;
 module_param(gaugeless_ffc, bool, 0644);
 MODULE_PARM_DESC(gaugeless_ffc,
 		 "without the pack gauge: finish the charge after PD PPS with the stock FFC");
@@ -884,9 +884,10 @@ MODULE_PARM_DESC(gaugeless_ffc,
  * from 4390 mV, see qcom_battmgr_buck_guard()) and the battery reports the
  * stock percentage (erhai_uisoc.h) instead of the firmware's, which stays
  * in charge_contract. Only for the stock pack's battery profile, the same
- * decision as gaugeless_ffc. Clearing it gives both back to the firmware.
+ * decision as gaugeless_ffc. On by default; clearing it gives both back to
+ * the firmware.
  */
-static bool gaugeless_full;
+static bool gaugeless_full = true;
 module_param(gaugeless_full, bool, 0644);
 MODULE_PARM_DESC(gaugeless_full,
 		 "without the pack gauge: the stock full decision and percentage");

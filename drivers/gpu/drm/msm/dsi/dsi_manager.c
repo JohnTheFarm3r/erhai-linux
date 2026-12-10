@@ -517,6 +517,10 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
+	/* The panel sets it when it takes a stretched front porch (AVR). */
+	if (!msm_dsi_is_cmd_mode(msm_dsi))
+		drm_connector_attach_vrr_capable_property(connector);
+
 	return 0;
 }
 
@@ -640,6 +644,15 @@ bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi)
 bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi)
 {
 	return IS_MASTER_DSI_LINK(msm_dsi->id);
+}
+
+void msm_dsi_setup_avr(struct msm_dsi *msm_dsi, bool enable)
+{
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+
+	msm_dsi_host_setup_avr(msm_dsi->host, enable);
+	if (IS_BONDED_DSI() && other_dsi)
+		msm_dsi_host_setup_avr(other_dsi->host, enable);
 }
 
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)

@@ -587,6 +587,31 @@ static void dpu_hw_intf_disable_autorefresh(struct dpu_hw_intf *intf,
 
 }
 
+/*
+ * Stepped AVR: past the vertical front porch the timing engine repeats the
+ * frame in steps of step_lines until a trigger starts the next one or the
+ * frame reaches slow_vtotal (in pixel clocks).
+ */
+static void dpu_hw_intf_avr_ctrl(struct dpu_hw_intf *intf, bool enable,
+				 u32 slow_vtotal, u32 step_lines)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	if (enable) {
+		DPU_REG_WRITE(c, INTF_AVR_VTOTAL, slow_vtotal);
+		DPU_REG_WRITE(c, INTF_AVR_MODE, step_lines << 16);
+		DPU_REG_WRITE(c, INTF_AVR_CONTROL, BIT(0));
+	} else {
+		DPU_REG_WRITE(c, INTF_AVR_CONTROL, 0);
+		DPU_REG_WRITE(c, INTF_AVR_MODE, 0);
+	}
+}
+
+static void dpu_hw_intf_avr_trigger(struct dpu_hw_intf *intf)
+{
+	DPU_REG_WRITE(&intf->hw, INTF_AVR_TRIGGER, 0x1);
+}
+
 static void dpu_hw_intf_program_intf_cmd_cfg(struct dpu_hw_intf *intf,
 					     struct dpu_hw_intf_cmd_mode_cfg *cmd_mode_cfg)
 {
@@ -659,6 +684,8 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 		else
 			c->ops.vsync_sel = dpu_hw_intf_vsync_sel;
 		c->ops.disable_autorefresh = dpu_hw_intf_disable_autorefresh;
+		c->ops.avr_ctrl = dpu_hw_intf_avr_ctrl;
+		c->ops.avr_trigger = dpu_hw_intf_avr_trigger;
 	}
 
 	/* Technically, INTF_CONFIG2 is present for DPU 5.0+, but

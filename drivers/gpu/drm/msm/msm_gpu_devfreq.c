@@ -74,6 +74,142 @@ static unsigned long get_freq(struct msm_gpu *gpu)
 	return clk_get_rate(gpu->core_clk);
 }
 
+static unsigned long msm_devfreq_downstep(struct devfreq *devfreq,
+		unsigned long now, unsigned long target)
+{
+	struct device *dev = devfreq->dev.parent;
+	unsigned int i;
+
+	/*
+	 * Devfreq applied the floors before calling the target, but a probe
+	 * asks for the OPP below from scratch: never step under a QoS minimum
+	 * (a compositor's boost while it animates) or the thermal floor.
+	 */
+	target = max3(target, devfreq->scaling_min_freq,
+		      (unsigned long)dev_pm_qos_read_value(dev,
+				DEV_PM_QOS_MIN_FREQUENCY) * HZ_PER_KHZ);
+
+	/* A newly lowered cooling or QoS ceiling takes effect at once. */
+	if (now > devfreq->scaling_max_freq ||
+	    DIV_ROUND_UP(now, HZ_PER_KHZ) >
+	    dev_pm_qos_read_value(dev, DEV_PM_QOS_MAX_FREQUENCY))
+		return target;
+
+	/* Devfreq built this table from the GPU OPPs in ascending order. */
+	for (i = devfreq->max_state; i > 0; i--) {
+		unsigned long rate = devfreq->freq_table[i - 1];
+
+		if (rate < now)
+			return max(rate, target);
+	}
+
+	return target;
+}
+
+/*
+ * simple_ondemand sends a GPU that was more than upthreshold busy for one
+ * polling window straight to its top OPP, and then steps it back down: a
+ * game near the threshold swings between its working clock and the top
+ * several times a second. A busy GPU rises instead to what the governor's
+ * own rule sets at full load, the current clock * 100 / (upthreshold -
+ * downdifferential / 2), at least one OPP. A GPU busy for the whole window
+ * is already behind: its frames are late, and it still goes to the top at
+ * once. A boost (the QoS minimum) is kept.
+ */
+#define MSM_DEVFREQ_SATURATED	95
+
+/*
+ * simple_ondemand sets the clock that would bring the load to (upthreshold
+ * - downdifferential / 2) if busy time fell with the clock, and the OPP table
+ * rounds it up. With OPPs 10-12 % apart, a GPU 69-80 % busy keeps any OPP it
+ * reaches, even when its busy time does not fall with the clock and the
+ * extra clock buys nothing (a game can sit at 72 % busy on two OPPs apart,
+ * for the same frames). So a GPU that
+ * stays below the keep band for MSM_DEVFREQ_PROBE_MIN windows tries the OPP
+ * below. If the load then crosses upthreshold within
+ * MSM_DEVFREQ_PROBE_SETTLE windows, the rise takes it back, and the next try
+ * waits twice as long, up to MSM_DEVFREQ_PROBE_MAX windows (3.2 s at 50 ms).
+ */
+#define MSM_DEVFREQ_PROBE_MIN		4
+#define MSM_DEVFREQ_PROBE_MAX		64
+#define MSM_DEVFREQ_PROBE_SETTLE	3
+
+static int msm_devfreq_governor_target(struct device *dev, unsigned long *freq,
+		u32 flags)
+{
+	struct msm_gpu *gpu = dev_to_gpu(dev);
+	struct msm_gpu_devfreq *df = &gpu->devfreq;
+	struct msm_drm_private *priv = gpu->dev->dev_private;
+	struct devfreq_simple_ondemand_data *tuning = &priv->gpu_devfreq_config;
+	struct devfreq_dev_status *window = &df->devfreq->last_status;
+	unsigned long now = get_freq(gpu);
+	bool light = df->active_sample && *freq < now &&
+		     !(flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND);
+	unsigned long cap, boost;
+	struct dev_pm_opp *opp;
+	bool probed = false;
+
+	if (now && *freq > now && window->total_time &&
+	    window->busy_time * 100 < window->total_time * MSM_DEVFREQ_SATURATED) {
+		cap = mult_frac(now, 100, tuning->upthreshold -
+				tuning->downdifferential / 2);
+		cap = max(cap, now + 1);
+		opp = dev_pm_opp_find_freq_ceil(dev, &cap);
+		if (!IS_ERR(opp)) {
+			dev_pm_opp_put(opp);
+			boost = (unsigned long)dev_pm_qos_read_value(dev,
+					DEV_PM_QOS_MIN_FREQUENCY) * HZ_PER_KHZ;
+			*freq = min(*freq, max(cap, boost));
+		}
+		df->calm = 0;
+	} else {
+		unsigned long held;
+
+		if (light && !df->was_light) {
+			/* Give the next frame one window before a multi-OPP drop. */
+			*freq = msm_devfreq_downstep(df->devfreq, now, *freq);
+		}
+
+		/* The governor's rate is exact; the OPP table rounds it up. */
+		held = *freq;
+		opp = dev_pm_opp_find_freq_ceil(dev, &held);
+		if (IS_ERR(opp))
+			held = now;
+		else
+			dev_pm_opp_put(opp);
+
+		if (df->active_sample && now && held == now && window->total_time &&
+		    (u64)window->busy_time * 100 < (u64)window->total_time *
+		    (tuning->upthreshold - tuning->downdifferential)) {
+			if (++df->calm >= max(df->probe_wait, MSM_DEVFREQ_PROBE_MIN)) {
+				*freq = msm_devfreq_downstep(df->devfreq, now, 0);
+				df->calm = 0;
+				if (*freq < now)
+					probed = true;
+			}
+		} else {
+			df->calm = 0;
+		}
+	}
+
+	if (probed) {
+		df->probe_age = 1;
+	} else if (df->probe_age) {
+		if (*freq > now) {
+			df->probe_wait = min(max(df->probe_wait, MSM_DEVFREQ_PROBE_MIN) * 2,
+					     MSM_DEVFREQ_PROBE_MAX);
+			df->probe_age = 0;
+		} else if (++df->probe_age > MSM_DEVFREQ_PROBE_SETTLE) {
+			df->probe_wait = MSM_DEVFREQ_PROBE_MIN;
+			df->probe_age = 0;
+		}
+	}
+	df->was_light = light;
+	df->active_sample = false;
+
+	return msm_devfreq_target(dev, freq, flags);
+}
+
 static int msm_devfreq_get_dev_status(struct device *dev,
 		struct devfreq_dev_status *status)
 {
@@ -89,6 +225,8 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	time = ktime_get();
 	status->total_time = ktime_us_delta(time, df->time);
 	df->time = time;
+	df->active_sample = status->total_time && !df->suspended &&
+			    !df->idle_freq && READ_ONCE(gpu->active_submits);
 
 	if (df->suspended) {
 		mutex_unlock(&df->lock);
@@ -122,7 +260,7 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 static struct devfreq_dev_profile msm_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
 	.polling_ms = 50,
-	.target = msm_devfreq_target,
+	.target = msm_devfreq_governor_target,
 	.get_dev_status = msm_devfreq_get_dev_status,
 	.get_cur_freq = msm_devfreq_get_cur_freq,
 };
@@ -147,13 +285,20 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 		return;
 
 	/*
-	 * Setup default values for simple_ondemand governor tuning.  We
-	 * want to throttle up at 50% load for the double-buffer case,
-	 * where due to stalling waiting for vblank we could get stuck
-	 * at (for ex) 30fps at 50% utilization.
+	 * Setup default values for simple_ondemand governor tuning.
+	 * Throttling up at 50% load covers the double-buffer case, where a
+	 * client stalled on vblank looks half busy, but it holds the GPU
+	 * near its top clock whenever it is about half busy: a game at
+	 * 60 fps ran at 1.15 GHz and 44% busy where 584 MHz and 76% busy
+	 * kept every frame, for 1.8 W more. A frame late for its deadline
+	 * still raises the clock (msm_fence_set_deadline), so aim for 75-80%
+	 * busy instead. At
+	 * 80-85% the same game ran at 554 MHz, its rise capped
+	 * (msm_devfreq_governor_target), and missed more than twice the
+	 * frames: a heavier frame found no room.
 	 */
-	priv->gpu_devfreq_config.upthreshold = 50;
-	priv->gpu_devfreq_config.downdifferential = 10;
+	priv->gpu_devfreq_config.upthreshold = 80;
+	priv->gpu_devfreq_config.downdifferential = 5;
 
 	mutex_init(&df->lock);
 	df->suspended = true;
@@ -238,6 +383,10 @@ void msm_devfreq_resume(struct msm_gpu *gpu)
 	df->time = ktime_get();
 	df->suspended = false;
 	mutex_unlock(&df->lock);
+
+	mutex_lock(&df->devfreq->lock);
+	df->was_light = false;
+	mutex_unlock(&df->devfreq->lock);
 
 	devfreq_resume_device(df->devfreq);
 }

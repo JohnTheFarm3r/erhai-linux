@@ -753,6 +753,15 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	return false;
 }
 
+void dpu_encoder_setup_dsi_avr(struct drm_encoder *drm_enc, bool enable)
+{
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	msm_dsi_setup_avr(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]],
+			  enable);
+}
+
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
 			struct msm_display_info *disp_info)
 {
@@ -2234,10 +2243,14 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	unsigned long timeout_ms;
+	u32 vrefresh;
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
-	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 /
-			drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
+	vrefresh = drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
+	/* A stretched frame lasts up to the AVR floor's period. */
+	if (dpu_enc->cur_master && dpu_enc->cur_master->avr_enabled)
+		vrefresh = dpu_enc->cur_master->avr_min_vfreq;
+	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 / vrefresh;
 
 	atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
 	mod_timer(&dpu_enc->frame_done_timer,

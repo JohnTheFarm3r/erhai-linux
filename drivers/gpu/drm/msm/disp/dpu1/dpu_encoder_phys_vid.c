@@ -254,6 +254,39 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
+/*
+ * Stepped AVR (VRR): while it is on, a frame that has nothing new is
+ * repeated whole, down to the panel's floor, and the next kickoff starts a
+ * frame at the following step. The panel keeps its line timing, so a touch
+ * controller locked to its VSYNC stays in step.
+ */
+static void dpu_encoder_phys_vid_set_avr(struct dpu_encoder_phys *phys_enc,
+		bool enable)
+{
+	struct dpu_hw_intf *intf = phys_enc->hw_intf;
+	bool master = dpu_encoder_phys_vid_is_master(phys_enc);
+	unsigned long lock_flags;
+
+	if (enable == phys_enc->avr_enabled)
+		return;
+
+	if (enable && master)
+		dpu_encoder_setup_dsi_avr(phys_enc->parent, true);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	intf->ops.avr_ctrl(intf, enable, phys_enc->avr_slow_vtotal,
+			   phys_enc->cached_mode.vtotal);
+	/* End a frame being stretched now, not at the floor. */
+	if (!enable && phys_enc->enable_state == DPU_ENC_ENABLED)
+		intf->ops.avr_trigger(intf);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	if (!enable && master)
+		dpu_encoder_setup_dsi_avr(phys_enc->parent, false);
+
+	phys_enc->avr_enabled = enable;
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -263,6 +296,7 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	u32 fmt_fourcc;
 	unsigned long lock_flags;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+	u32 min_vfreq, fps, steps;
 
 	drm_mode_init(&mode, &phys_enc->cached_mode);
 
@@ -330,6 +364,27 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
 	programmable_fetch_config(phys_enc, &timing_params);
+
+	/*
+	 * A panel that takes its front porch stretched by whole frames down
+	 * to min_vfreq gets AVR while the CRTC asks for VRR. The stretch ends
+	 * on a step, so the floor is the mode's rate over a whole number.
+	 */
+	min_vfreq = phys_enc->connector ?
+		phys_enc->connector->display_info.monitor_range.min_vfreq : 0;
+	fps = drm_mode_vrefresh(&phys_enc->cached_mode);
+	phys_enc->avr_min_vfreq = 0;
+	if (phys_enc->hw_intf->ops.avr_ctrl && min_vfreq && fps >= 2 * min_vfreq) {
+		steps = fps / min_vfreq;
+		phys_enc->avr_min_vfreq = fps / steps;
+		phys_enc->avr_slow_vtotal = steps *
+			(timing_params.vsync_pulse_width + timing_params.v_back_porch +
+			 timing_params.height + timing_params.v_front_porch) *
+			(timing_params.hsync_pulse_width + timing_params.h_back_porch +
+			 timing_params.width + timing_params.h_front_porch);
+		dpu_encoder_phys_vid_set_avr(phys_enc,
+				phys_enc->parent->crtc->state->vrr_enabled);
+	}
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -391,6 +446,8 @@ static void dpu_encoder_phys_vid_atomic_mode_set(
 	phys_enc->irq[INTR_IDX_VSYNC] = phys_enc->hw_intf->cap->intr_vsync;
 
 	phys_enc->irq[INTR_IDX_UNDERRUN] = phys_enc->hw_intf->cap->intr_underrun;
+
+	phys_enc->connector = conn_state->connector;
 }
 
 static int dpu_encoder_phys_vid_control_vblank_irq(
@@ -533,14 +590,19 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 		struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_hw_ctl *hw_ctl = phys_enc->hw_ctl;
+	unsigned int timeout_ms = 50;
 	int ret;
 
 	if (!hw_ctl)
 		return 0;
 
+	/* The flush latches when a stretched frame ends: three at the floor. */
+	if (phys_enc->avr_enabled)
+		timeout_ms = max(timeout_ms, 3000 / phys_enc->avr_min_vfreq);
+
 	ret = wait_event_timeout(phys_enc->pending_kickoff_wq,
 		(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
-		msecs_to_jiffies(50));
+		msecs_to_jiffies(timeout_ms));
 	if (ret <= 0) {
 		DPU_ERROR("vblank timeout: ctl=%d intf=%d flush=%x pending=%x\n",
 			  hw_ctl->idx, phys_enc->hw_intf->idx,
@@ -562,6 +624,19 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 	drm_enc = phys_enc->parent;
 
 	ctl = phys_enc->hw_ctl;
+
+	if (phys_enc->avr_min_vfreq &&
+	    drm_enc->crtc->state->vrr_enabled != phys_enc->avr_enabled) {
+		dpu_encoder_phys_vid_set_avr(phys_enc,
+					     drm_enc->crtc->state->vrr_enabled);
+		/* The AVR registers latch with the interface's flush. */
+		if (ctl->ops.update_pending_flush_intf &&
+		    (!dpu_encoder_phys_vid_needs_single_flush(phys_enc) ||
+		     dpu_encoder_phys_vid_is_master(phys_enc)))
+			ctl->ops.update_pending_flush_intf(ctl,
+							   phys_enc->hw_intf->idx);
+	}
+
 	if (!ctl->ops.wait_reset_status)
 		return;
 
@@ -607,6 +682,8 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 		DPU_ERROR("already disabled\n");
 		return;
 	}
+
+	dpu_encoder_phys_vid_set_avr(phys_enc, false);
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
@@ -681,6 +758,11 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 		phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 1);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->enable_state = DPU_ENC_ENABLED;
+	} else if (phys_enc->avr_enabled) {
+		/* A new frame: end the stretch at the next step. */
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 	}
 }
 

@@ -112,6 +112,10 @@ struct dpu_hw_intf_ops {
 
 	void (*program_intf_cmd_cfg)(struct dpu_hw_intf *intf,
 				     struct dpu_hw_intf_cmd_mode_cfg *cmd_mode_cfg);
+
+	void (*avr_ctrl)(struct dpu_hw_intf *intf, bool enable,
+			 u32 slow_vtotal, u32 step_lines);
+	void (*avr_trigger)(struct dpu_hw_intf *intf);
 };
 
 struct dpu_hw_intf {
