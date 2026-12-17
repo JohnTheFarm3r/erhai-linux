@@ -289,6 +289,8 @@ struct pogo_kb {
 	bool heartbeat_seen;
 	bool wake_pending;
 	u8 brand;
+	u8 ble_mac[6];
+	bool have_ble_mac;
 	struct input_dev *kbd;
 	struct input_dev *tp;
 	u8 keys[8];
@@ -688,6 +690,15 @@ static void pogo_kb_rx_sync(struct pogo_kb *kb, const u8 *data, u8 len)
 		return;
 
 	heartbeat = data[0] == POGO_KB_SYNC_HEARTBEAT && data[1] == POGO_KB_SYNC_FORMAT;
+
+	if (data[0] == POGO_KB_SYNC_POWER_ON && data[1] == POGO_KB_SYNC_FORMAT &&
+	    len >= 9) {
+		memcpy(kb->ble_mac, &data[3], sizeof(kb->ble_mac));
+		kb->have_ble_mac = true;
+	} else if (heartbeat && len >= 10) {
+		memcpy(kb->ble_mac, &data[4], sizeof(kb->ble_mac));
+		kb->have_ble_mac = true;
+	}
 
 	if (!kb->kbd) {
 		/* Any sync packet announces a powered keyboard */
@@ -1527,6 +1538,32 @@ static const struct of_device_id pogo_kb_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, pogo_kb_of_match);
 
+static ssize_t ble_mac_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct pogo_kb *kb = dev_get_drvdata(dev);
+	bool have;
+	u8 mac[6];
+
+	spin_lock(&kb->rx_lock);
+	have = kb->have_ble_mac;
+	memcpy(mac, kb->ble_mac, sizeof(mac));
+	spin_unlock(&kb->rx_lock);
+
+	if (!have)
+		return sysfs_emit(buf, "\n");
+
+	return sysfs_emit(buf, "%02X:%02X:%02X:%02X:%02X:%02X\n",
+			  mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
+}
+static DEVICE_ATTR_RO(ble_mac);
+
+static struct attribute *pogo_kb_attrs[] = {
+	&dev_attr_ble_mac.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(pogo_kb);
+
 static struct serdev_device_driver pogo_kb_driver = {
 	.probe = pogo_kb_probe,
 	.remove = pogo_kb_remove,
@@ -1534,6 +1571,7 @@ static struct serdev_device_driver pogo_kb_driver = {
 		.name = "oneplus-pogo-keyboard",
 		.of_match_table = pogo_kb_of_match,
 		.pm = pm_sleep_ptr(&pogo_kb_pm_ops),
+		.dev_groups = pogo_kb_groups,
 	},
 };
 module_serdev_device_driver(pogo_kb_driver);
