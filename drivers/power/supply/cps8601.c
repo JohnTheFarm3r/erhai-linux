@@ -184,6 +184,7 @@ struct cps8601 {
 	bool			have_check;
 	bool			ready;
 	bool			removing;	/* unbound: init/ready must not reschedule */
+	bool			charge_enabled;
 
 	u32			ocp_uv;
 	u32			ovp_uv;
@@ -728,8 +729,8 @@ static void cps8601_fw_update_check(struct cps8601 *chip)
 		fw = NULL;
 	}
 	if (ret) {
-		dev_info(chip->dev,
-			 "%s missing, keeping factory firmware\n", path);
+		dev_dbg(chip->dev,
+			"%s missing, keeping factory firmware\n", path);
 		return;
 	}
 
@@ -841,7 +842,8 @@ static void cps8601_attach_work(struct work_struct *work)
 {
 	struct cps8601 *chip = container_of(work, struct cps8601, attach_work);
 
-	if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing))
+	if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing) &&
+	    READ_ONCE(chip->charge_enabled))
 		cps8601_hboost_req(chip, CPS8601_HBOOST_ATTACH_CODE);
 }
 
@@ -875,14 +877,15 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 		chip->present = false;
 		cps8601_forget_pen(chip);
 		chip->pen_soc = -1;
+	chip->charge_enabled = true;
 		dev_info(chip->dev, "pen removed\n");
 	}
 	if (active & CPS8601_IRQ_RX_FRAME)
 		cps8601_handle_rx_frame(chip);
 	if (active & CPS8601_IRQ_CHG_STATE) {
-		unsigned int chg = 0;
+		u16 chg = 0;
 
-		regmap_read(chip->regmap, CPS8601_REG_CHG_STATUS, &chg);
+		cps8601_read16(chip, CPS8601_REG_CHG_STATUS, &chg);
 		if (chg & CPS8601_CHG_ERR_MASK)
 			dev_warn(chip->dev, "charge anomaly, status %#x\n", chg);
 		else
@@ -909,7 +912,8 @@ static void cps8601_init_work(struct work_struct *work)
 	 * 10 V attach code is sent from the RX_ATTACH IRQ, once a pen is
 	 * actually detected.  The ACK-gated request mirrors the vendor's
 	 * 512 ms × ~60 retry loop. */
-	if (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing))
+	if (READ_ONCE(chip->suspended) || READ_ONCE(chip->removing) ||
+	    !READ_ONCE(chip->charge_enabled))
 		return;
 	ret = cps8601_hboost_req(chip, CPS8601_HBOOST_DEFAULT_CODE);
 	if (ret) {
@@ -965,7 +969,8 @@ static void cps8601_init_work(struct work_struct *work)
 	/* IRQ is armed only once the chip is up: the 2.5 s MCU boot window
 	 * would otherwise feed INT glitches into the handler before the
 	 * chip can answer, and the stock system registers it here too. */
-	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
+	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended) ||
+	    !READ_ONCE(chip->charge_enabled))
 		goto out_nopm;
 	ret = request_threaded_irq(chip->irq, NULL, cps8601_irq,
 				   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
@@ -976,7 +981,8 @@ static void cps8601_init_work(struct work_struct *work)
 	}
 	chip->irq_armed = true;
 
-	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
+	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended) ||
+	    !READ_ONCE(chip->charge_enabled))
 		goto out_nopm;
 
 	/*
@@ -1003,14 +1009,16 @@ static void cps8601_ready_work(struct work_struct *work)
 					    ready_work.work);
 
 	guard(mutex)(&chip->io_lock);
-	if (!(READ_ONCE(chip->removing) || READ_ONCE(chip->suspended)) && !chip->ready) {
+	if (!READ_ONCE(chip->removing) && !READ_ONCE(chip->suspended) &&
+	    READ_ONCE(chip->charge_enabled) && !chip->ready) {
 		/* retry entry: the first power-on raced a slow-starting
 		 * ADSP (hboost service swallows early rail requests), so
 		 * re-run the whole rail + power-on + probe sequence */
 		schedule_work(&chip->init_work);
 		return;
 	}
-	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended))
+	if (READ_ONCE(chip->removing) || READ_ONCE(chip->suspended) ||
+	    !READ_ONCE(chip->charge_enabled))
 		return;
 
 	/* vendor terminal state keeps sw_en HIGH (it gates the MCU supply);
@@ -1169,6 +1177,45 @@ static ssize_t fsk_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(fsk);
 
+static int cps8601_stop_coil(struct cps8601 *chip);
+
+static ssize_t charge_enable_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->charge_enabled));
+}
+
+static ssize_t charge_enable_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct cps8601 *chip = i2c_get_clientdata(to_i2c_client(dev));
+	bool en;
+	int ret;
+
+	ret = kstrtobool(buf, &en);
+	if (ret)
+		return ret;
+	if (en == READ_ONCE(chip->charge_enabled))
+		return count;
+
+	if (!en) {
+		WRITE_ONCE(chip->charge_enabled, false);
+		cps8601_stop_coil(chip);
+	} else {
+		WRITE_ONCE(chip->charge_enabled, true);
+		if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->removing)) {
+			chip->init_retries = 0;
+			schedule_work(&chip->init_work);
+		}
+	}
+
+	return count;
+}
+static DEVICE_ATTR_RW(charge_enable);
+
 static struct attribute *cps8601_attrs[] = {
 	&dev_attr_present.attr,
 	&dev_attr_pen_address.attr,
@@ -1178,6 +1225,7 @@ static struct attribute *cps8601_attrs[] = {
 	&dev_attr_tx_current.attr,
 	&dev_attr_scan.attr,
 	&dev_attr_fsk.attr,
+	&dev_attr_charge_enable.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(cps8601);
@@ -1197,12 +1245,10 @@ static const struct regmap_config cps8601_progmap_cfg = {
 };
 
 /* No wake source or IRQ wake: the coil rail is released before suspend. */
-static int cps8601_quiesce(struct cps8601 *chip)
+static int cps8601_stop_coil(struct cps8601 *chip)
 {
 	int ret;
 	bool active;
-
-	WRITE_ONCE(chip->suspended, true);
 	cancel_delayed_work_sync(&chip->ready_work);
 	cancel_work_sync(&chip->init_work);
 	cancel_delayed_work_sync(&chip->ready_work);
@@ -1224,8 +1270,14 @@ static int cps8601_quiesce(struct cps8601 *chip)
 	return active ? ret : 0;
 }
 
+static int cps8601_quiesce(struct cps8601 *chip)
+{
+	WRITE_ONCE(chip->suspended, true);
+	return cps8601_stop_coil(chip);
+}
+
 static int cps8601_pm_notify(struct notifier_block *nb,
-			   unsigned long action, void *data)
+			     unsigned long action, void *data)
 {
 	struct cps8601 *chip = container_of(nb, struct cps8601, pm_nb);
 
@@ -1234,7 +1286,8 @@ static int cps8601_pm_notify(struct notifier_block *nb,
 	case PM_HIBERNATION_PREPARE:
 		if (cps8601_quiesce(chip)) {
 			WRITE_ONCE(chip->suspended, false);
-			schedule_work(&chip->init_work);
+			if (READ_ONCE(chip->charge_enabled))
+				schedule_work(&chip->init_work);
 			return NOTIFY_BAD;
 		}
 		break;
@@ -1242,8 +1295,10 @@ static int cps8601_pm_notify(struct notifier_block *nb,
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		WRITE_ONCE(chip->suspended, false);
-		chip->init_retries = 0;
-		schedule_work(&chip->init_work);
+		if (READ_ONCE(chip->charge_enabled)) {
+			chip->init_retries = 0;
+			schedule_work(&chip->init_work);
+		}
 		break;
 	}
 	return NOTIFY_DONE;
@@ -1262,6 +1317,7 @@ static int cps8601_probe(struct i2c_client *client)
 	chip->client = client;
 	chip->dev = dev;
 	chip->pen_soc = -1;
+	chip->charge_enabled = true;
 	i2c_set_clientdata(client, chip);
 
 	chip->regmap = devm_regmap_init_i2c(client, &cps8601_regmap_cfg);
