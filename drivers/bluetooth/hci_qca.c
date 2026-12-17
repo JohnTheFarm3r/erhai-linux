@@ -46,6 +46,9 @@
 #define HCI_IBS_WAKE_ACK	0xFC
 #define HCI_MAX_IBS_SIZE	10
 
+/* Qualcomm WCN7860 peripheral subsystem event packet */
+#define HCI_PERI_EVENT_PKT	0x34
+
 #define IBS_WAKE_RETRANS_TIMEOUT_MS	100
 #define IBS_BTSOC_TX_IDLE_TIMEOUT	msecs_to_jiffies(200)
 #define IBS_HOST_TX_IDLE_TIMEOUT_MS	2000
@@ -161,6 +164,7 @@ struct qca_data {
 	struct delayed_work ctrl_memdump_timeout;
 	struct qca_memdump_info *qca_memdump;
 	unsigned long flags;
+	struct dentry *debugfs_ibs_dir;
 	struct completion drop_ev_comp;
 	wait_queue_head_t suspend_wait_q;
 	enum qca_memdump_states memdump_state;
@@ -665,6 +669,7 @@ static void qca_debugfs_init(struct hci_dev *hdev)
 		return;
 
 	ibs_dir = debugfs_create_dir("ibs", hdev->debugfs);
+	qca->debugfs_ibs_dir = ibs_dir;
 
 	/* read only */
 	mode = 0444;
@@ -743,6 +748,9 @@ static int qca_close(struct hci_uart *hu)
 	kfree_skb(qca->rx_skb);
 
 	hu->priv = NULL;
+
+	debugfs_remove_recursive(qca->debugfs_ibs_dir);
+	qca->debugfs_ibs_dir = NULL;
 
 	kfree(qca);
 
@@ -1127,6 +1135,7 @@ static void qca_controller_memdump(struct work_struct *work)
 		if (!test_bit(QCA_MEMDUMP_COLLECTION, &qca->flags)) {
 			bt_dev_err(hu->hdev, "QCA: Discarding other packets");
 			kfree(qca_memdump);
+			qca->qca_memdump = NULL;
 			kfree_skb(skb);
 			mutex_unlock(&qca->hci_memdump_lock);
 			return;
@@ -1209,6 +1218,14 @@ static int qca_controller_memdump_event(struct hci_dev *hdev,
 	return 0;
 }
 
+static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	bt_dev_dbg(hdev, "QCA peripheral event (%u bytes): %*ph",
+		   skb->len, min_t(int, skb->len, 16), skb->data);
+	kfree_skb(skb);
+	return 0;
+}
+
 static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
@@ -1267,14 +1284,22 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	.lsize = 0, \
 	.maxlen = HCI_MAX_IBS_SIZE
 
+#define QCA_PERI_EVENT \
+	.type = HCI_PERI_EVENT_PKT, \
+	.hlen = 3, \
+	.loff = 2, \
+	.lsize = 1, \
+	.maxlen = HCI_MAX_EVENT_SIZE + 1
+
 static const struct h4_recv_pkt qca_recv_pkts[] = {
-	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
-	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
-	{ H4_RECV_EVENT,           .recv = qca_recv_event    },
-	{ H4_RECV_ISO,             .recv = hci_recv_frame    },
-	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
-	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
-	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	{ H4_RECV_ACL,             .recv = qca_recv_acl_data   },
+	{ H4_RECV_SCO,             .recv = hci_recv_frame      },
+	{ H4_RECV_EVENT,           .recv = qca_recv_event      },
+	{ H4_RECV_ISO,             .recv = hci_recv_frame      },
+	{ QCA_PERI_EVENT,          .recv = qca_recv_peri_event },
+	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind    },
+	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack    },
+	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind   },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
@@ -1406,28 +1431,31 @@ static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
 {
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb;
-	u8 cmd[] = { 0x31, 0x00, 0xF1, 0xFF, 0x02, 0x02, 0x00};
+	u8 cmd[] = { 0x31, 0x00, 0xF1, 0xFF, 0x02, 0x02, 0x00 };
+	int err;
 
 	cmd[6] = qca_get_baudrate_value(baudrate);
 
-	if(!hu->serdev) {
+	if (!hu->serdev)
 		return -ENODEV;
-	}
 
-	if (send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu) < 0)
-		return -1;
-
-	msleep(10);
+	/*
+	 * Queue IBS wake and the WCN7860 peripheral baudrate command ahead of
+	 * qca_set_speed(). They are flushed together with HCI baudrate change
+	 * (0xFC48) while RTS is deasserted; the controller's 0x34 peripheral
+	 * event reply arrives at the new operating speed and is consumed by
+	 * qca_recv_peri_event().
+	 */
+	err = send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
+	if (err < 0)
+		return err;
 
 	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
-	if (!skb) {
+	if (!skb)
 		return -ENOMEM;
-	}
 
 	skb_put_data(skb, cmd, sizeof(cmd));
 	skb_queue_tail(&qca->txq, skb);
-
-	msleep(100);
 
 	return 0;
 }
@@ -1779,6 +1807,27 @@ static bool qca_wakeup(struct hci_dev *hdev)
 	return wakeup;
 }
 
+static void qca_port_close(struct hci_uart *hu)
+{
+	/* HCI_UART_PROTO_READY tracks whether the port is open, so a port
+	 * left closed by a failed qca_port_open() is not closed again by
+	 * hci_uart_close() or hci_uart_unregister_device().
+	 */
+	if (test_and_clear_bit(HCI_UART_PROTO_READY, &hu->flags))
+		serdev_device_close(hu->serdev);
+}
+
+static int qca_port_open(struct hci_uart *hu)
+{
+	int ret;
+
+	ret = serdev_device_open(hu->serdev);
+	if (!ret)
+		set_bit(HCI_UART_PROTO_READY, &hu->flags);
+
+	return ret;
+}
+
 static int qca_port_reopen(struct hci_uart *hu)
 {
 	int ret;
@@ -1788,8 +1837,8 @@ static int qca_port_reopen(struct hci_uart *hu)
 	 * Without this, we will have RTS and CTS synchronization
 	 * issues.
 	 */
-	serdev_device_close(hu->serdev);
-	ret = serdev_device_open(hu->serdev);
+	qca_port_close(hu);
+	ret = qca_port_open(hu);
 	if (ret) {
 		bt_dev_err(hu->hdev, "failed to open port");
 		return ret;
@@ -1813,12 +1862,12 @@ static int qca_regulator_init(struct hci_uart *hu)
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 
 	if (!qcadev->bt_power->vregs_on) {
-		serdev_device_close(hu->serdev);
+		qca_port_close(hu);
 		ret = qca_regulator_enable(qcadev);
 		if (ret)
 			return ret;
 
-		ret = serdev_device_open(hu->serdev);
+		ret = qca_port_open(hu);
 		if (ret) {
 			bt_dev_err(hu->hdev, "failed to open port");
 			return ret;
@@ -2107,8 +2156,8 @@ out:
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
-				serdev_device_close(hu->serdev);
-				ret = serdev_device_open(hu->serdev);
+				qca_port_close(hu);
+				ret = qca_port_open(hu);
 				if (ret) {
 					bt_dev_err(hdev, "failed to open port");
 					return ret;
@@ -2311,6 +2360,10 @@ static void qca_power_off(struct hci_uart *hu)
 	qca_flush(hu);
 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
 	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
+	if (qca->tx_vote)
+		serial_clock_vote(HCI_IBS_TX_VOTE_CLOCK_OFF, hu);
+	if (qca->rx_vote)
+		serial_clock_vote(HCI_IBS_RX_VOTE_CLOCK_OFF, hu);
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 
 	/* Non-serdev device usually is powered by external power
@@ -2576,7 +2629,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		if (!qcadev->bt_en &&
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850))
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_WCN7860))
 			power_ctrl_enabled = false;
 
 		qcadev->sw_ctrl = devm_gpiod_get_optional(&serdev->dev, "swctrl",
