@@ -82,11 +82,13 @@ enum qcom_battmgr_variant {
 #define NOTIF_OPLUS_OTG_ENABLE		0x50
 #define NOTIF_OPLUS_OTG_DISABLE		0x51
 #define NOTIF_OPLUS_CID_DETECT		0x53
+#define NOTIF_OPLUS_QC_DETECT		0x54
 #define NOTIF_OPLUS_TYPEC_STATE		0x55
 #define NOTIF_OPLUS_PLUGIN		0x57
 #define NOTIF_OPLUS_APSD_DONE		0x58
-/* OPLUS firmware: UFCS and reverse charging events */
+/* OPLUS firmware: charge pump, UFCS and reverse charging events */
 #define NOTIF_OPLUS_PD_SVOOC		0x56
+#define NOTIF_OPLUS_CP_MOS_DISABLE	0x64
 #define NOTIF_OPLUS_UFCS_HANDSHAKE_OK	0x71
 #define NOTIF_OPLUS_UFCS_DISABLE_MOS	0x73
 #define NOTIF_OPLUS_SOURCECAP_DONE	0x79
@@ -957,7 +959,7 @@ static int qcom_battmgr_gauge_read(struct qcom_battmgr *b,
 	int ret;
 
 	if (!psy)
-		return -ENODEV;
+		return READ_ONCE(b->gauge_state) == GAUGE_UNKNOWN ? -EAGAIN : -ENODEV;
 	ret = power_supply_get_property(psy, psp, &val);
 	if (!ret)
 		*value = val.intval;
@@ -2838,6 +2840,12 @@ static unsigned int qcom_battmgr_buck_guard(struct qcom_battmgr *b)
 
 	ret = qcom_battmgr_get_property(b, BATTMGR_BAT_PROPERTY_GET, BATT_VOLT_NOW, &uv);
 	ret = ret ?: qcom_battmgr_get_property(b, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, &temp);
+	if (ret == -EREMOTEIO || ret == -ETIMEDOUT) {
+		ret = qcom_battmgr_get_property(b, BATTMGR_BAT_PROPERTY_GET,
+						BATT_VOLT_NOW, &uv);
+		ret = ret ?: qcom_battmgr_get_property(b, BATTMGR_BAT_PROPERTY_GET,
+						       BATT_TEMP, &temp);
+	}
 	if (!ret && !uv)
 		ret = -ENODATA;
 	if (ret)
@@ -2908,6 +2916,11 @@ static unsigned int qcom_battmgr_buck_guard(struct qcom_battmgr *b)
 	ret = qcom_battmgr_buck_write(b, BATT_OPLUS_CHG_EN,
 				      !disable && !b->charge_policy_hold && !b->charge_inhibited,
 				      &b->buck_enable_applied);
+	if (ret == -EREMOTEIO || ret == -ETIMEDOUT)
+		ret = qcom_battmgr_buck_write(b, BATT_OPLUS_CHG_EN,
+					      !disable && !b->charge_policy_hold &&
+					      !b->charge_inhibited,
+					      &b->buck_enable_applied);
 	if (ret)
 		goto fail;
 	/*
@@ -3203,7 +3216,8 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 	return jiffies_to_msecs(b->buck.next_sample - jiffies) ?: 1;
 
 fail:
-	if (b->buck_error != ret)
+	if (b->buck_error != ret &&
+	    !(ret == -EAGAIN && READ_ONCE(b->gauge_state) == GAUGE_UNKNOWN))
 		dev_warn(b->dev, "buck supervision failed: %d; withdrawing charge output\n", ret);
 	b->buck_error = ret;
 	b->buck.current_count = b->buck.sw_count = b->buck.hw_count = 0;
@@ -3795,6 +3809,11 @@ fixed_contract:
 		if (ret)
 			goto failed;
 		if (vbus < (qc ? 8000000 : PD_VBUS_RISEN_UV)) {
+			if (battmgr->pd_state == PD_ACTIVE && vbus < 2500000) {
+				qcom_battmgr_pd_stop(battmgr, false, "vbus dropped");
+				qcom_battmgr_pd_log(battmgr, type);
+				return PD_POLL_MS;
+			}
 			if (battmgr->pd_state == PD_WAIT &&
 			    time_before(jiffies, battmgr->pd_since +
 					msecs_to_jiffies(qc ? 350 : PD_CONFIG_TIMEOUT_MS)))
@@ -3832,7 +3851,7 @@ fixed_contract:
 	}
 
 failed:
-	dev_warn(battmgr->dev, "PD: 9 V request failed: %d\n", ret);
+	dev_warn(battmgr->dev, "%s: 9 V request failed: %d\n", qc ? "QC" : "PD", ret);
 	qcom_battmgr_pd_stop(battmgr, false, "request failed");
 	battmgr->pd_since = jiffies;
 	if (!qc && dedicated) {
@@ -4771,6 +4790,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		}
 		fallthrough;
 	case NOTIF_OPLUS_CID_DETECT:
+	case NOTIF_OPLUS_QC_DETECT:
 	case NOTIF_OPLUS_SOURCECAP_DONE:
 	case NOTIF_OPLUS_TYPEC_STATE:
 	case NOTIF_OPLUS_PLUGIN:
@@ -4783,6 +4803,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 			break;
 		}
 		fallthrough;
+	case NOTIF_OPLUS_CP_MOS_DISABLE:
 	case NOTIF_OPLUS_UFCS_DISABLE_MOS:
 	case NOTIF_OPLUS_POWER_ROLE:
 	case NOTIF_OPLUS_PD_HARD_RESET:
@@ -5011,9 +5032,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 				return;
 			}
 
-			battmgr->error = le32_to_cpu(resp->intval.result);
-			if (battmgr->error)
+			if (le32_to_cpu(resp->intval.result)) {
+				dev_dbg(battmgr->dev, "bat property %#x firmware error: %#x\n",
+					property, le32_to_cpu(resp->intval.result));
+				battmgr->error = -EREMOTEIO;
 				goto out_complete;
+			}
 
 			battmgr->resp_property = property;
 			battmgr->resp_value = le32_to_cpu(resp->intval.value);
@@ -5112,9 +5136,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			return;
 		}
 
-		battmgr->error = le32_to_cpu(resp->intval.result);
-		if (battmgr->error)
+		if (le32_to_cpu(resp->intval.result)) {
+			dev_dbg(battmgr->dev, "usb property %#x firmware error: %#x\n",
+				property, le32_to_cpu(resp->intval.result));
+			battmgr->error = -EREMOTEIO;
 			goto out_complete;
+		}
 
 		battmgr->resp_property = property;
 		battmgr->resp_value = le32_to_cpu(resp->intval.value);
@@ -5176,9 +5203,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			return;
 		}
 
-		battmgr->error = le32_to_cpu(resp->intval.result);
-		if (battmgr->error)
+		if (le32_to_cpu(resp->intval.result)) {
+			dev_dbg(battmgr->dev, "wls property %#x firmware error: %#x\n",
+				property, le32_to_cpu(resp->intval.result));
+			battmgr->error = -EREMOTEIO;
 			goto out_complete;
+		}
 
 		switch (property) {
 		case WLS_ONLINE:
