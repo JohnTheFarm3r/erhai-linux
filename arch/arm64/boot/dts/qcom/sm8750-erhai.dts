@@ -2558,6 +2558,9 @@
 		compatible = "oplus,wls-charger-cps8601";
 		reg = <0x41>;
 
+		pinctrl-0 = <&cps8601_int_default>;
+		pinctrl-names = "default";
+
 		int-gpios = <&tlmm 172 GPIO_ACTIVE_HIGH>;
 		sleep-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
 		scan-gpios = <&tlmm 56 GPIO_ACTIVE_HIGH>;
@@ -2567,10 +2570,10 @@
 		off-state-gpios = <&tlmm 107 GPIO_ACTIVE_HIGH>;
 		sw-en-gpios = <&tlmm 105 GPIO_ACTIVE_HIGH>;
 
-		oplus,ocp-threshold = <500>;
+		oplus,ocp-threshold = <1150>;
 		oplus,ovp-threshold = <12000>;
 		oplus,lvp-threshold = <4000>;
-		oplus,fod-threshold = <400>;
+		oplus,fod-threshold = <2200>;
 	};
 };
 
@@ -3011,6 +3014,16 @@
 	status = "disabled";
 };
 
+/*
+ * lpass_vamacro provides the fsgen clock to lpass_rxmacro and lpass_txmacro;
+ * no DMICs are wired on OnePlus Pad 3 (both built-in microphones are analog
+ * AMIC1/AMIC5 via WCD9390), so specify the default 4.8 MHz rate explicitly
+ * to silence the missing-property error at probe.
+ */
+&lpass_vamacro {
+	qcom,dmic-sample-rate = <4800000>;
+};
+
 &swr1 {
 	status = "okay";
 
@@ -3049,6 +3062,13 @@
 
 	pps_cp_irq_default: pps-cp-irq-default-state {
 		pins = "gpio163";
+		function = "gpio";
+		bias-pull-up;
+		drive-strength = <2>;
+	};
+
+	cps8601_int_default: cps8601-int-default-state {
+		pins = "gpio172";
 		function = "gpio";
 		bias-pull-up;
 		drive-strength = <2>;
@@ -3292,7 +3312,7 @@
 
 		vddaon-supply = <&vreg_pmu_aon_0p59>;
 		vddbtcx-supply = <&vreg_pmu_wlcx_0p8>;
-		vddbtcmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p85>;
 		vddrfa0p9-supply = <&vreg_pmu_rfa_0p8>;
 		vddrfa1p3-supply = <&vreg_pmu_rfa_1p2>;
 		vddrfa1p9-supply = <&vreg_pmu_rfa_1p8>;
