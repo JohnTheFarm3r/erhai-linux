@@ -153,6 +153,7 @@ static int novatek_get_modes(struct drm_panel *panel,
 {
 	struct novatek *ctx = to_novatek(panel);
 	const struct panel_desc *desc = ctx->desc;
+	unsigned int max_vfreq = 0;
 	int i;
 
 	for (i = 0; i < desc->num_modes; i++) {
@@ -170,6 +171,8 @@ static int novatek_get_modes(struct drm_panel *panel,
 		if (i == 0)
 			mode->type |= DRM_MODE_TYPE_PREFERRED;
 
+		max_vfreq = max_t(unsigned int, max_vfreq, drm_mode_vrefresh(m));
+
 		drm_mode_set_name(mode);
 		drm_mode_probed_add(connector, mode);
 	}
@@ -180,8 +183,7 @@ static int novatek_get_modes(struct drm_panel *panel,
 
 	if (desc->vrr_min_vfreq) {
 		connector->display_info.monitor_range.min_vfreq = desc->vrr_min_vfreq;
-		connector->display_info.monitor_range.max_vfreq =
-			drm_mode_vrefresh(&desc->modes[0]);
+		connector->display_info.monitor_range.max_vfreq = max_vfreq;
 		drm_connector_set_vrr_capable_property(connector, true);
 	}
 
@@ -634,31 +636,34 @@ static int csot_xn242_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * Stock timings of OnePlus Pad 3 panel qcom,mdss_dsi_panel_XN242_P_D_A0024_vid
+ * (dual-DSI, 1696 px/link, porches doubled for combined mode).
+ * 120 Hz is kept first (PREFERRED) to match the bootloader default.
+ */
+#define CSOT_XN242_MODE(hfp, hsw, hbp, vfp, vbp, fps)				\
+	{									\
+		.clock = (1696U + (hfp) + (hsw) + (hbp)) * 2U *			\
+			 (2400U + (vfp) + 2U + (vbp)) * (fps) / 1000U,		\
+		.hdisplay = 1696 * 2,						\
+		.hsync_start = (1696 + (hfp)) * 2,				\
+		.hsync_end = (1696 + (hfp) + (hsw)) * 2,			\
+		.htotal = (1696 + (hfp) + (hsw) + (hbp)) * 2,			\
+		.vdisplay = 2400,						\
+		.vsync_start = 2400 + (vfp),					\
+		.vsync_end = 2400 + (vfp) + 2,					\
+		.vtotal = 2400 + (vfp) + 2 + (vbp),				\
+		.type = DRM_MODE_TYPE_DRIVER,					\
+	}
+
 static const struct drm_display_mode csot_xn242_modes[] = {
-	{
-		.clock = (1696 + 50 + 32 + 64) * 2 * (2400 + 26 + 2 + 230) * 120 / 1000,
-		.hdisplay = 1696 * 2,
-		.hsync_start = (1696 + 50) * 2,
-		.hsync_end = (1696 + 50 + 32) * 2,
-		.htotal = (1696 + 50 + 32 + 64) * 2,
-		.vdisplay = 2400,
-		.vsync_start = 2400 + 26,
-		.vsync_end = 2400 + 26 + 2,
-		.vtotal = 2400 + 26 + 2 + 230,
-		.type = DRM_MODE_TYPE_DRIVER,
-	},
-	{
-		.clock = (1696 + 210 + 80 + 160) * 2 * (2400 + 26 + 2 + 52) * 90 / 1000,
-		.hdisplay = 1696 * 2,
-		.hsync_start = (1696 + 210) * 2,
-		.hsync_end = (1696 + 210 + 80) * 2,
-		.htotal = (1696 + 210 + 80 + 160) * 2,
-		.vdisplay = 2400,
-		.vsync_start = 2400 + 26,
-		.vsync_end = 2400 + 26 + 2,
-		.vtotal = 2400 + 26 + 2 + 52,
-		.type = DRM_MODE_TYPE_DRIVER,
-	},
+	CSOT_XN242_MODE(50, 32, 64, 26, 230, 120),
+	CSOT_XN242_MODE(34, 16, 20, 26, 52, 144),
+	CSOT_XN242_MODE(210, 80, 160, 26, 52, 90),
+	CSOT_XN242_MODE(50, 32, 64, 2684, 230, 60),
+	CSOT_XN242_MODE(210, 80, 160, 2010, 52, 50),
+	CSOT_XN242_MODE(210, 80, 160, 2196, 52, 48),
+	CSOT_XN242_MODE(50, 32, 64, 8000, 230, 30),
 };
 
 static const struct drm_panel_funcs csot_xn242_panel_funcs = {
