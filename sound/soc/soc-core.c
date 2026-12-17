@@ -388,6 +388,14 @@ static struct snd_soc_pcm_runtime *soc_new_pcm_runtime(
 		return NULL;
 	}
 
+	/*
+	 * devm_kzalloc_flex() initializes the __counted_by() counter to the
+	 * allocated element count when built with GCC 15+ / Clang
+	 * (CONFIG_CC_HAS_COUNTED_BY), but snd_soc_rtd_add_component() expects
+	 * num_components to start from zero.
+	 */
+	rtd->num_components = 0;
+
 	rtd->dev = dev;
 	INIT_LIST_HEAD(&rtd->list);
 	for_each_pcm_streams(stream) {
