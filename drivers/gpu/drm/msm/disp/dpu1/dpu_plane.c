@@ -893,6 +893,14 @@ static int dpu_plane_split(struct drm_plane *plane,
 		num_stages = 1;
 
 	/*
+	 * The loop below only rewrites the configs of the stages in use. Clear
+	 * them all first, otherwise the rects of a mixer pair that a smaller
+	 * topology no longer uses survive from the previous state, and SSPPs
+	 * get reserved and programmed for them.
+	 */
+	memset(pstate->pipe_cfg, 0, sizeof(pstate->pipe_cfg));
+
+	/*
 	 * For wide plane that exceeds SSPP rectangle constrain, it needed to
 	 * be split and mapped to 2 rectangles with 1 config for 2:2:1.
 	 * For 2 interfaces cases, such as dual DSI, 2:2:2 topology is needed.
@@ -1214,7 +1222,8 @@ static int dpu_plane_assign_resource_in_stage(struct dpu_sw_pipe *pipe,
 					      struct drm_plane_state *plane_state,
 					      struct dpu_global_state *global_state,
 					      struct drm_crtc *crtc,
-					      struct dpu_rm_sspp_requirements *reqs)
+					      struct dpu_rm_sspp_requirements *reqs,
+					      bool allow_multirect)
 {
 	struct drm_plane *plane = plane_state->plane;
 	struct dpu_kms *dpu_kms = _dpu_plane_get_kms(plane);
@@ -1233,7 +1242,8 @@ static int dpu_plane_assign_resource_in_stage(struct dpu_sw_pipe *pipe,
 	if (drm_rect_width(&r_pipe_cfg->src_rect) == 0)
 		return 0;
 
-	if (dpu_plane_try_multirect_parallel(pipe, pipe_cfg, r_pipe, r_pipe_cfg,
+	if (allow_multirect &&
+	    dpu_plane_try_multirect_parallel(pipe, pipe_cfg, r_pipe, r_pipe_cfg,
 					      pipe->sspp,
 					      msm_framebuffer_format(plane_state->fb),
 					      dpu_kms->catalog->caps->max_linewidth))
@@ -1262,6 +1272,7 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 	struct dpu_sw_pipe *pipe;
 	struct dpu_sw_pipe_cfg *pipe_cfg;
 	const struct msm_format *fmt;
+	bool allow_multirect;
 	int i, ret;
 
 	pstate = to_dpu_plane_state(plane_state);
@@ -1285,9 +1296,18 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 		(plane_state->src_h >> 16 != plane_state->crtc_h);
 
 	reqs.rot90 = drm_rotation_90_or_270(plane_state->rotation);
+	/*
+	 * Keep the quad-pipe (4:4:2) topology out of SSPP multi-rect pairing:
+	 * stock runs one SSPP per mixer at high refresh rates (e.g. 144 Hz),
+	 * and pairing two mixers of a stage into one SSPP exceeds per-SSPP
+	 * clock budget or garbles output on dual-DSI DSC merge panels.
+	 */
+	allow_multirect = dpu_kms->use_multirect &&
+			  dpu_crtc_get_num_lm(crtc_state) <= 2;
 
 	for (i = 0; i < STAGES_PER_PLANE; i++) {
-		if (prev_adjacent_pstate[i] &&
+		if (allow_multirect &&
+		    prev_adjacent_pstate[i] &&
 		    dpu_plane_try_multirect_shared(pstate, prev_adjacent_pstate[i], fmt,
 						   dpu_kms->catalog->caps->max_linewidth,
 						   i))
@@ -1301,7 +1321,8 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 		ret = dpu_plane_assign_resource_in_stage(pipe, pipe_cfg,
 							 plane_state,
 							 global_state,
-							 crtc, &reqs);
+							 crtc, &reqs,
+							 allow_multirect);
 		if (ret)
 			return ret;
 	}
