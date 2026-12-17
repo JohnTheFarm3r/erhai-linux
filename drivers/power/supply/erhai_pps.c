@@ -294,6 +294,27 @@ module_param(pps_voocphy_enable, bool, 0444);
 MODULE_PARM_DESC(pps_voocphy_enable,
 		 "value written to USB_PPS_VOOCPHY_ENABLE(49) on PPS entry (default 1 = vendor order; lab experiment 2b sets 0)");
 
+/* ---- safe system-load compensation while CP 2:1 is engaged ---- */
+static bool pps_sys_comp = true;
+module_param(pps_sys_comp, bool, 0644);
+MODULE_PARM_DESC(pps_sys_comp,
+		 "compensate system load in 2:1 CP taper within cell limits (default Y)");
+
+static unsigned int pps_sys_comp_max_ma = 2000;
+module_param(pps_sys_comp_max_ma, uint, 0644);
+MODULE_PARM_DESC(pps_sys_comp_max_ma,
+		 "maximum extra PPS bus current (mA) added for system load (default 2000, hard cap 3000)");
+
+static unsigned int pps_sys_comp_vbat_max_mv = 4350;
+module_param(pps_sys_comp_vbat_max_mv, uint, 0644);
+MODULE_PARM_DESC(pps_sys_comp_vbat_max_mv,
+		 "disable system-load compensation above this cell voltage (mV, default 4350, hard cap 4380)");
+
+static unsigned int pps_sys_comp_temp_max_ddc = 410;
+module_param(pps_sys_comp_temp_max_ddc, uint, 0644);
+MODULE_PARM_DESC(pps_sys_comp_temp_max_ddc,
+		 "disable system-load compensation at or above this battery temp (deci-C, default 410 = 41.0 C, hard cap 420)");
+
 /* ---- state machine ---- */
 enum pps_state {
 	PPS_IDLE = 0,		/* nothing attached / not a PPS adapter */
@@ -366,6 +387,8 @@ struct erhai_pps {
 	unsigned int		curve_idx;
 	unsigned int		source_ma;
 	unsigned int		cell_ma;
+	unsigned int		sys_comp_ma;
+	int			sys_load_ma;
 	unsigned long		over_since;
 	unsigned int		pump_limit_ma;
 	unsigned long		ibat_over_since;
@@ -592,6 +615,75 @@ static unsigned int pps_cell_limit(struct erhai_pps *p, bool entering)
 }
 
 /*
+ * System-load compensation while the 2:1 charge pump is engaged and the buck
+ * is suspended.  In that topology the pump feeds both the running system and
+ * the battery in parallel: I_pump_out (~= 2 * pump_ibus_ma) = I_sys + I_bat.
+ *
+ * When SOC is high (taper at 1.5 A bus) and active CPU/GPU load draws 15-20 W,
+ * capping the adapter at cell_ma starves the bus and discharges the battery
+ * even though the adapter has headroom and the cell is well below CV.
+ *
+ * Safety invariants (checked every 500 ms):
+ *  - Active only while CP 2:1 is engaged with buck suspended.
+ *  - Immediately disabled on the last curve step, above vbat_max (<=4380 mV),
+ *    within 80 mV of CV, below 15 C, at/above temp_max (<=42 C), or when hot.
+ *  - Immediately disabled whenever real pack current exceeds 2 * cell_ma.
+ *  - Targets at most 60% of the curve's own cell current into the battery
+ *    (40% safety margin for sudden load drops); ramps up gently (+250 mA/poll)
+ *    and drops immediately when load falls.
+ */
+static unsigned int pps_update_sys_comp(struct erhai_pps *p, unsigned int cell_ma)
+{
+	unsigned int max_comp = min(READ_ONCE(pps_sys_comp_max_ma), 3000U);
+	int vbat_max = (int)min(READ_ONCE(pps_sys_comp_vbat_max_mv), 4380U);
+	int temp_max = (int)min(READ_ONCE(pps_sys_comp_temp_max_ddc), 420U);
+	int cv_limit = min(pps_cv(p, p->temp_ddc), pps_cv(p, p->curve_temp));
+	int cell_bat_cap = (int)cell_ma * 2;
+	int bat_goal_ma, bus_out_ma, sys_ma, need_bus_ma;
+	unsigned int want_ma;
+
+	p->sys_load_ma = 0;
+
+	if (!READ_ONCE(pps_sys_comp) || !max_comp ||
+	    !pps_cp_is_engaged() || !p->buck_off ||
+	    !p->curve || p->curve->steps[p->curve_idx].last ||
+	    p->gl_hot ||
+	    p->vbat_mv > vbat_max || p->vbat_mv >= cv_limit - 80 ||
+	    p->temp_ddc < 150 || p->temp_ddc >= temp_max ||
+	    p->ibat_ma > cell_bat_cap) {
+		p->sys_comp_ma = 0;
+		return 0;
+	}
+
+	bus_out_ma = max(p->pump_ibus_ma, 0) * 2;
+	sys_ma = max(0, bus_out_ma - p->ibat_ma);
+	p->sys_load_ma = sys_ma;
+
+	/* Ignore light idle/browser draw (< 1 A) unless the pack is discharging. */
+	if (sys_ma < 1000 && p->ibat_ma >= 0) {
+		p->sys_comp_ma = 0;
+		return 0;
+	}
+
+	bat_goal_ma = (cell_bat_cap * 60) / 100;
+	need_bus_ma = (sys_ma + bat_goal_ma) / 2;
+	if (need_bus_ma <= (int)cell_ma) {
+		p->sys_comp_ma = 0;
+		return 0;
+	}
+
+	want_ma = min((unsigned int)(need_bus_ma - (int)cell_ma), max_comp);
+	want_ma = (want_ma / 50U) * 50U;
+
+	if (want_ma <= p->sys_comp_ma)
+		p->sys_comp_ma = want_ma;
+	else
+		p->sys_comp_ma = min(want_ma, p->sys_comp_ma + 250U);
+
+	return p->sys_comp_ma;
+}
+
+/*
  * Without the pack gauge, on every poll with an engaged pump: is the battery
  * the firmware reports the one the pumps see? -EBADMSG ends fast charging
  * for this plug.
@@ -747,6 +839,8 @@ static int pps_revert(struct erhai_pps *p)
 	p->adc_held = false;
 	p->set_volt_mv = 0;
 	p->set_curr_ma = 0;
+	p->sys_comp_ma = 0;
+	p->sys_load_ma = 0;
 	p->high_bus_samples = 0;
 	p->buck_off = false;
 	p->cp_lift_since = 0;
@@ -862,6 +956,8 @@ static int pps_cp_release(struct erhai_pps *p, const char *why, bool count)
 		return -EIO;
 	p->pump_limit_ma = 4000;
 	p->cp_lift_since = 0;
+	p->sys_comp_ma = 0;
+	p->sys_load_ma = 0;
 	if (count) {
 		p->cp_rearms++;
 		p->cp_holdoff_until = jiffies + msecs_to_jiffies(pps_cp_rearm_ms);
@@ -938,7 +1034,7 @@ static int pps_cp_step(struct erhai_pps *p)
 			return rc;
 		}
 		if (!p->slave_failures || time_after_eq(jiffies, p->slave_retry_at)) {
-			rc = sc8547a_pps_share(cibus, diff, min(p->source_ma, p->cell_ma), &slave_ma);
+			rc = sc8547a_pps_share(cibus, diff, p->target_curr_ma, &slave_ma);
 			if (rc) {
 				/* Remove any uncertain enable (including a lost ACK).
 				 * Stop feeding the slave. Its REG09 watchdog is 1 s.
@@ -987,17 +1083,27 @@ static int pps_cp_step(struct erhai_pps *p)
 		} else {
 			p->cp_low_cnt = 0;
 		}
-		nv = p->set_volt_mv;
-		if (cibus > (int)(target + 500) || cvbus > pps_cp_max_volt_mv ||
-		    p->vbus_mv > pps_cp_max_volt_mv || max(p->pump_ibus_ma - slave_ma, slave_ma) >= 4500)
-			nv -= pps_cp_vstep_over_mv;
-		else if (cibus > (int)(target + pps_cp_ibus_band_ma) ||
-			 p->ibat_ma > (int)min(pps_cp_ibat_max_ma,
-					       p->gaugeless ? ERHAI_PPS_IBAT_MAX_MA : 13600U))
-			nv -= pps_cp_vstep_mv;
-		else if (cibus < (int)target - (int)pps_cp_ibus_band_ma &&
-			 diff < (int)pps_cp_diff_max_mv)
-			nv += pps_cp_vstep_mv;
+		{
+			unsigned int ibat_cap = min(pps_cp_ibat_max_ma,
+						    p->gaugeless ? ERHAI_PPS_IBAT_MAX_MA : 13600U);
+
+			if (p->sys_comp_ma)
+				ibat_cap = min(ibat_cap, p->cell_ma * 2U);
+
+			nv = p->set_volt_mv;
+			if (cibus > (int)(target + 500) || cvbus > pps_cp_max_volt_mv ||
+			    p->vbus_mv > pps_cp_max_volt_mv ||
+			    max(p->pump_ibus_ma - slave_ma, slave_ma) >= 4500 ||
+			    (p->sys_comp_ma && p->ibat_ma > (int)ibat_cap + 500))
+				nv -= pps_cp_vstep_over_mv;
+			else if (cibus > (int)(target + pps_cp_ibus_band_ma) ||
+				 p->ibat_ma > (int)ibat_cap)
+				nv -= pps_cp_vstep_mv;
+			else if (cibus < (int)target - (int)pps_cp_ibus_band_ma &&
+				 diff < (int)pps_cp_diff_max_mv &&
+				 (!p->sys_comp_ma || p->ibat_ma < (int)ibat_cap))
+				nv += pps_cp_vstep_mv;
+		}
 		nv = clamp_t(unsigned int, nv, cvbat * 2 + 100, pps_cp_max_volt_mv);
 		if (nv != p->set_volt_mv && pps_pdo_set(p, nv, p->set_curr_ma))
 			return -EIO;
@@ -1185,7 +1291,15 @@ static void pps_poll(struct erhai_pps *p)
 			pps_exit(p, "buck FCC unavailable");
 			return;
 		}
-		p->target_curr_ma = min3(p->source_ma, cell_ma, p->pump_limit_ma);
+		{
+			unsigned int sys_comp = pps_update_sys_comp(p, cell_ma);
+			unsigned int max_bus_ma = min(p->source_ma, p->pump_limit_ma);
+
+			if (p->gaugeless)
+				max_bus_ma = min3(max_bus_ma, p->gl_cap_ma,
+						  p->gl_hot ? ERHAI_PPS_HOT_MA : UINT_MAX);
+			p->target_curr_ma = min(max_bus_ma, cell_ma + sys_comp);
+		}
 		if (p->set_curr_ma > p->target_curr_ma &&
 		    pps_pdo_set(p, p->set_volt_mv, p->target_curr_ma)) {
 			pps_exit(p, PPS_EXIT_REASON_SET_FAIL);
@@ -1232,6 +1346,8 @@ static void pps_poll(struct erhai_pps *p)
 		}
 		p->source_ma = adapter_ma;
 		p->cell_ma = cell_ma;
+		p->sys_comp_ma = 0;
+		p->sys_load_ma = 0;
 		p->pump_limit_ma = 4000;
 		p->slave_failures = 0;
 		p->ibat_over_since = 0;
@@ -1686,7 +1802,10 @@ static ssize_t erhai_pps_describe(void *data, char *buf, ssize_t off)
 	if (erhai_pps_gaugeless_ma() >= 0)
 		off += sysfs_emit_at(buf, off, "gaugeless_pps_ma=%d gaugeless_done=%d ",
 				     erhai_pps_gaugeless_ma(), p->gl_done);
-	return off + sysfs_emit_at(buf, off, "protocol=%s state=%s request_mv=%u request_ma=%u pump=%u pump_ibus_ma=%d exits=%u last_exit=%s\n",
+	off += sysfs_emit_at(buf, off, "sys_comp_ma=%u sys_load_ma=%d ",
+			     p->sys_comp_ma, p->sys_load_ma);
+	return off + sysfs_emit_at(buf, off,
+			  "protocol=%s state=%s request_mv=%u request_ma=%u pump=%u pump_ibus_ma=%d exits=%u last_exit=%s\n",
 			  p->ufcs ? "ufcs" :
 			  p->state == PPS_IDLE ? "none" : "pps",
 			  pps_state_names[p->state], p->set_volt_mv, p->set_curr_ma,
