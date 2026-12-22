@@ -129,6 +129,32 @@ MODULE_PARM_DESC(fw_force,
  * (bugreport pen-bugreport-analysis.md; the 24976 note was wrong) */
 static unsigned int fw_project_id = 24926;
 module_param(fw_project_id, uint, 0444);
+
+/* Test knobs (LineageOS comparison) */
+static bool stock_reset = true;
+module_param(stock_reset, bool, 0644);
+MODULE_PARM_DESC(stock_reset, "End bring-up like the Oplus driver: sleep low, sw_en 50 ms power cycle");
+static uint ocp_override;
+module_param(ocp_override, uint, 0644);
+MODULE_PARM_DESC(ocp_override, "OCP threshold override (Oplus DT: 500), 0 = use DT");
+static uint fod_override;
+module_param(fod_override, uint, 0644);
+MODULE_PARM_DESC(fod_override, "FOD threshold override (Oplus DT: 400), 0 = use DT");
+static bool ept_stop = true;
+module_param(ept_stop, bool, 0644);
+MODULE_PARM_DESC(ept_stop, "Stop the coil on an OCP/OVP/FOD/OTP/POCP end-of-power like the Oplus driver");
+static bool stock_power_on = true;
+module_param(stock_power_on, bool, 0644);
+MODULE_PARM_DESC(stock_power_on, "Power the MCU up in the Oplus order (off_state/scan low, sw_en, sleep high as wakeup)");
+static bool redock = true;
+module_param(redock, bool, 0644);
+MODULE_PARM_DESC(redock, "If the pen was docked during bring-up, RESET_SYS the MCU to replay the dock handshake");
+static bool wake_int = true;
+module_param(wake_int, bool, 0644);
+MODULE_PARM_DESC(wake_int, "Wake the MCU through the INT pin before probing the chip id");
+static bool log_irq;
+module_param(log_irq, bool, 0644);
+MODULE_PARM_DESC(log_irq, "Log raw IRQ status words (rate limited)");
 MODULE_PARM_DESC(fw_project_id,
 	"project id used in the wireless_pen/<id>/cps8601_firmware.bin path");
 
@@ -281,6 +307,20 @@ static void cps8601_power_on(struct cps8601 *chip)
 	 * high for the whole session: it is the boost enable that powers
 	 * the MCU, not an off request.
 	 */
+	if (stock_power_on) {
+		/* Oplus init_work_func: every line low at probe, then sw_en
+		 * high, 10 ms, GP_0 (sleep) high as wakeup, 2.5 s, chip id.
+		 * off_state and scan stay low until after the thresholds. */
+		gpiod_set_value(chip->off_state_gpiod, 0);
+		gpiod_set_value(chip->scan_gpiod, 0);
+		gpiod_set_value(chip->sleep_gpiod, 0);
+		gpiod_set_value(chip->sw_en_gpiod, 1);
+		msleep(10);
+		gpiod_set_value(chip->sleep_gpiod, 1);
+		msleep(2500);
+		dev_info(chip->dev, "oplus power-on order used\n");
+		return;
+	}
 	gpiod_set_value(chip->off_state_gpiod, 1);
 	gpiod_set_value(chip->scan_gpiod, 1);
 	gpiod_set_value(chip->sleep_gpiod, 0);
@@ -862,6 +902,8 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	active = status;
+	if (log_irq)
+		dev_info_ratelimited(chip->dev, "irq status %#06x\n", status);
 	cps8601_write16(chip, CPS8601_REG_IRQ_ACK, status);
 
 	if (active & CPS8601_IRQ_RX_ATTACH) {
@@ -879,6 +921,8 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 		chip->pen_soc = -1;
 	chip->charge_enabled = true;
 		dev_info(chip->dev, "pen removed\n");
+		if (ept_stop)
+			gpiod_set_value(chip->off_state_gpiod, 0);
 	}
 	if (active & CPS8601_IRQ_RX_FRAME)
 		cps8601_handle_rx_frame(chip);
@@ -886,13 +930,19 @@ static irqreturn_t cps8601_irq(int irq, void *data)
 		u16 chg = 0;
 
 		cps8601_read16(chip, CPS8601_REG_CHG_STATUS, &chg);
-		if (chg & CPS8601_CHG_ERR_MASK)
-			dev_warn(chip->dev, "charge anomaly, status %#x\n", chg);
-		else
-			dev_dbg(chip->dev, "charge status %#x\n", chg);
+		/* Oplus: bit 6 is TX_INT_EPT, 0x3e is the EPT reason:
+		 * 0 wrong pkt, 2 SSP, 3 rcv ept, 4 CEP to, 5 RPP to, 6 OCP,
+		 * 7 OVP, 8 UVP, 9 FOD, 10 OTP, 11 POCP */
+		dev_warn_ratelimited(chip->dev, "EPT, reason %#x\n", chg);
+		if (ept_stop && (chg & (BIT(6) | BIT(7) | BIT(9) | BIT(10) | BIT(11)))) {
+			gpiod_set_value(chip->off_state_gpiod, 1);
+			dev_warn(chip->dev, "EPT fault %#x: coil stopped (like Oplus), detach pen or toggle charge_enable\n", chg);
+		}
 	}
 	if (active & CPS8601_IRQ_PING_OK)
-		dev_dbg(chip->dev, "ping detected\n");
+		dev_info_ratelimited(chip->dev, "ping detected\n");
+	if (active & BIT(2))
+		dev_info_ratelimited(chip->dev, "SSP: receiver answered the ping\n");
 	if (active & CPS8601_IRQ_MISLOCATED)
 		dev_warn(chip->dev, "pen mislocated\n");
 
@@ -926,11 +976,22 @@ static void cps8601_init_work(struct work_struct *work)
 
 	cps8601_power_on(chip);
 
+	/* The 8051 sleeps at idle and NAKs until woken.  Use the wake
+	 * handshake the q-cali and fw-update paths already rely on: drive
+	 * INT high while probing the chip id (Oplus raises GP_0 here). */
+	if (wake_int) {
+		gpiod_direction_output(chip->int_gpiod, 1);
+		msleep(50);
+	}
 	for (tries = 0; tries < 10; tries++) {
 		ret = cps8601_read16(chip, CPS8601_REG_CHIP_ID, &id);
 		if (!ret && id == CPS8601_CHIP_ID)
 			break;
 		msleep(100);
+	}
+	if (wake_int) {
+		gpiod_direction_input(chip->int_gpiod);
+		dev_info(chip->dev, "chip id probe with INT wake: %#x after %d tries\n", id, tries + 1);
 	}
 	if (id != CPS8601_CHIP_ID) {
 		dev_warn(chip->dev,
@@ -953,6 +1014,12 @@ static void cps8601_init_work(struct work_struct *work)
 	ret = cps8601_read16(chip, CPS8601_REG_FW_VER, &chip->fw_version);
 	if (ret)
 		goto out_nopm;
+	if (ocp_override)
+		chip->ocp_uv = ocp_override;
+	if (fod_override)
+		chip->fod_uv = fod_override;
+	dev_info(chip->dev, "thresholds ocp %u lvp %u ovp %u fod %u\n",
+		 chip->ocp_uv, chip->lvp_uv, chip->ovp_uv, chip->fod_uv);
 	ret = cps8601_write16(chip, CPS8601_REG_OCP_TH, chip->ocp_uv);
 	ret = ret ?: cps8601_write16(chip, CPS8601_REG_LVP_TH, chip->lvp_uv);
 	ret = ret ?: cps8601_write16(chip, CPS8601_REG_OVP_TH, chip->ovp_uv);
@@ -1028,6 +1095,41 @@ static void cps8601_ready_work(struct work_struct *work)
 	msleep(50);
 	gpiod_set_value(chip->scan_gpiod, 1);
 	dev_info(chip->dev, "scan armed (stock post-ready state)\n");
+
+	if (stock_reset) {
+		/* Oplus init_work_func tail: GP_0 (sleep) low, then
+		 * cps_wls_hardware_reset(): sw_en low 50 ms, high 50 ms */
+		gpiod_set_value(chip->sleep_gpiod, 0);
+		gpiod_set_value(chip->sw_en_gpiod, 0);
+		msleep(50);
+		gpiod_set_value(chip->sw_en_gpiod, 1);
+		msleep(50);
+		dev_info(chip->dev, "oplus tail: sleep low, sw_en power cycled\n");
+		/* INT is falling-edge: a flag the MCU raised while it
+		 * rebooted keeps the line low and no later edge arrives.
+		 * Give it the vendor 2.5 s boot, then drain the status once. */
+		msleep(2500);
+		disable_irq(chip->irq);
+		cps8601_irq(chip->irq, chip);
+		enable_irq(chip->irq);
+		dev_info(chip->dev, "post-reset irq drain done\n");
+	}
+
+	if (redock && chip->present && !READ_ONCE(chip->pen_addr)) {
+		unsigned int ctrl = 0;
+
+		/* pen docked while the MCU booted: its ID/address packets
+		 * went out before the IRQ was armed.  Oplus TX_CMD_RESET_SYS
+		 * (CTRL bit 5) restarts the TX state machine and the dock
+		 * handshake with the handler listening. */
+		regmap_read(chip->regmap, CPS8601_REG_CTRL, &ctrl);
+		regmap_write(chip->regmap, CPS8601_REG_CTRL, ctrl | BIT(5));
+		dev_info(chip->dev, "redock: RESET_SYS sent (ctrl %#x)\n", ctrl);
+		msleep(2500);
+		disable_irq(chip->irq);
+		cps8601_irq(chip->irq, chip);
+		enable_irq(chip->irq);
+	}
 
 }
 
